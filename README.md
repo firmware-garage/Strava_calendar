@@ -1,0 +1,142 @@
+# strava-epd
+
+A daily Strava + calendar display for a desk or wall. Built for VS Code + PlatformIO.
+
+**Hardware:** DFRobot FireBeetle 2 ESP32-E + 7.5" e-paper (800×480, black/white) + DESPI-C02 adapter, powered by 3× AA batteries.
+
+**What it shows, once a day at 6 AM:**
+- Left: a generic month calendar, Sunday start, today highlighted, with the date and day of week in the header
+- Right: this week (Sunday–Saturday, miles) — total distance, total time, elevation
+- Cycling focus: max power this week, hours in Zone 2, avg power, longest ride
+- Pie chart of **time by sport** (moving time, not distance) — Cycling / Running / Swimming / Other. Slices with no time that week are hidden, so a ride-only week shows a single slice.
+
+![Sample layout](docs/sample-layout.webp)
+
+Sample week in the image: Cycling 6h 15m / 118.4 mi (64%), Running 2h 20m / 15.2 mi (24%), Swimming 1h 10m / 2.1 mi (12%). Total 9h 45m / 135.7 mi, max power 864 W, 3.9 h in Zone 2.
+
+## Hardware
+
+| Part | Notes |
+|---|---|
+| DFRobot FireBeetle 2 ESP32-E (DFR0654) | Low-power board, USB-C. ~14 µA in deep sleep, ~83 mA for ~15 s while awake. Do not substitute a generic DevKit — its USB chip + LED + regulator idle at 5–10 mA and will drain AA batteries in weeks. |
+| Waveshare 7.5" e-paper V2, 800×480, black/white | Or Good Display GDEY075T7, same panel. Skip red / 7-color panels: slower refresh, more battery. |
+| DESPI-C02 adapter | Set the RESE switch to **0.47**. Waveshare HAT rev 2.2 / 2.3 is not recommended for this build. |
+| 3× AA holder + low-quiescent 3.3 V buck | 3× alkaline = 4.5 V. You need a buck (or LDO with very low quiescent current) to 3.3 V. See Power below. |
+| Jumper wires | 8 wires for the display. |
+
+### Wiring — DESPI-C02 to FireBeetle 2 ESP32-E
+
+| DESPI-C02 | FireBeetle 2 ESP32-E |
+|---|---|
+| BUSY | GPIO 14 |
+| RES | GPIO 21 |
+| D/C | GPIO 22 |
+| CS | GPIO 13 |
+| SCK | GPIO 18 |
+| SDI (MOSI) | GPIO 23 |
+| GND | GND |
+| 3.3V | 3V3 |
+
+The panel itself connects to the DESPI-C02 with its flat ribbon cable. The pins above are the defaults in `include/config.h` and `src/main.cpp` — if you wire differently, change them there.
+
+Full notes in [docs/wiring.md](docs/wiring.md).
+
+### Low-power setup — do this
+
+1. **Cut the FireBeetle low-power pad.** On the FireBeetle 2 ESP32-E there is a thin trace labelled for low power. Cut it with a knife. This disconnects the RGB LED from battery power and drops sleep current by ~500 µA, to ~13 µA. After the cut the LED only runs on USB power.
+2. **No other LEDs.** Do not add a power LED. The e-paper keeps its image with no power at all, so there is nothing to indicate.
+3. **Hibernate before sleep.** The firmware calls `display.hibernate()` before `esp_deep_sleep_start()`. Do not remove that.
+
+## Power — 3× AA
+
+3× AA alkaline in series is 4.5 V, about 2500 mAh. **Do not feed 4.5 V straight into the FireBeetle 3V3 pin.** Use a low-quiescent buck converter to 3.3 V (quiescent < 10 µA, e.g. a Pololu 3.3 V step-down), 3× AA holder → buck → FireBeetle 3V3 + GND.
+
+Rough budget, once-daily refresh:
+- Sleep: ~20–25 µA total (ESP32 + buck + hibernated panel) ≈ 0.6 mAh/day
+- Wake: ~25 s at ~100 mA for Wi-Fi + Strava + full refresh ≈ 0.7 mAh/day
+- Total: ~1.3 mAh/day
+
+In practice, with self-discharge, cold, and Wi-Fi retries, expect 9–18 months on a set of alkalines. For reference, the same board + panel runs 6–12 months on a 5000 mAh LiPo at 30-minute refresh, so daily is much easier on battery.
+
+There is no battery-percentage readout in this build, by design: a buck holds 3.3 V constant until the AAs are nearly dead, so a voltage reading would read “full” until it suddenly is not. If you want a low-battery warning, use a buck with a low-battery / power-good output and wire it to a GPIO.
+
+## Setup — VS Code + PlatformIO
+
+1. Install [VS Code](https://code.visualstudio.com/) and the **PlatformIO IDE** extension.
+2. Clone / download this repo and open the folder in VS Code.
+3. Copy the secrets template:
+   ```bash
+   cp include/secrets.h.example include/secrets.h
+   ```
+   Fill in `include/secrets.h` (see Strava setup below). `secrets.h` is git-ignored — never commit it.
+4. Plug the FireBeetle in over USB-C.
+5. In VS Code: **PlatformIO: Upload** (or `pio run -t upload` in the terminal).
+6. Open the serial monitor at 115200 to watch the first fetch. On success the display draws, then the board deep sleeps until 6 AM tomorrow. On failure it draws an error box and retries in 1 hour.
+
+If the upload fails while the board is asleep, hold **BOOT**, tap **RST**, release BOOT, then upload again.
+
+## Strava setup
+
+The ESP32 cannot do the browser OAuth flow, so you do it once on your computer and give the device a long-lived refresh token.
+
+1. Create an API app at https://www.strava.com/settings/api
+   - Application Name: `strava-epd`
+   - Category: Visualisation
+   - Website: `http://localhost`
+   - Authorization Callback Domain: `localhost`
+   - Note the Client ID and Client Secret.
+2. Run the helper:
+   ```bash
+   pip install requests
+   python3 scripts/get_strava_token.py
+   ```
+   Paste your Client ID / Secret, open the printed URL, click Authorize, then paste the redirected `http://localhost/?code=...` URL back in.
+3. Copy the printed `refresh_token` into `include/secrets.h` as `STRAVA_REFRESH_TOKEN`, with the Client ID / Secret alongside it.
+4. Re-upload. On every wake the device trades the refresh token for a fresh access token.
+
+Scopes requested: `read,activity:read_all`. The `activity:read_all` scope is needed if any of your activities are private; without it, private activities are invisible to the API and your totals will be low.
+
+### How the numbers are computed
+
+- **Week:** Sunday 00:00 America/Chicago through now. Computed on-device from NTP time.
+- **Total distance / time / elevation:** summed from `GET /athlete/activities?after=<Sunday epoch>`.
+- **Max power:** the highest `max_watts` across this week's rides. The summary list usually carries it; if not, the device fetches the detailed activity.
+- **Zone 2 time:** for each ride, `GET /activities/{id}/zones` and sums `distribution_buckets[1].time` for `type == "power"` (bucket 1 is Zone 2 in your Strava power zones). Requires a power meter. If there is no power data, the display shows `--`.
+- **Pie chart:** by `moving_time` per sport, not distance. That is why a 1-hour swim still shows up next to a 6-hour ride. Sport mapping: Ride / VirtualRide / EBikeRide → Cycling, Run / VirtualRun / TrailRun → Running, Swim → Swimming, everything else → Other.
+- **Rate limits:** Strava allows 100 requests / 15 min and 1000 / day. This build uses about 1 + number-of-activities + number-of-rides calls per day, well under.
+
+## Changing things
+
+- **Units:** miles / feet / watts are in `include/config.h` and the labels in `src/main.cpp`. Change both together.
+- **Week start:** Sunday is hard-coded in `sundayEpoch()` in `src/main.cpp`. For Monday, subtract `(tm_wday + 6) % 7` days instead of `tm_wday`.
+- **Refresh time:** `REFRESH_HOUR_LOCAL` in `include/config.h` (default 6 AM). The device sleeps until the next 6 AM after each successful refresh.
+- **Panel variant:** if your panel is the older GDEW075T7 (EK79655), change the driver in `src/main.cpp` from `GxEPD2_750_GDEY075T7` to `GxEPD2_750_T7` and rebuild.
+- **Layout:** `drawHeader()`, `drawCalendar()`, and `drawStatsAndPie()` in `src/main.cpp` own the 800×480 layout. The sample image in `docs/sample-layout.webp` is the target to match.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Display stays blank / white | Wiring, or DESPI-C02 RESE switch not on 0.47. Check BUSY is wired — the driver waits on it. |
+| “WiFi failed” on serial | SSID / password in `secrets.h`, or 5 GHz-only network (ESP32 is 2.4 GHz only). |
+| “Strava auth failed” | Client ID / Secret / refresh token wrong, or the token was revoked at strava.com/settings/apps. Re-run `get_strava_token.py`. |
+| Totals look low | Private activities need `activity:read_all`. Re-authorize with that scope. |
+| Z2 shows `--` | No power meter on those rides, or no power zones set in Strava. |
+| Upload fails | Board is in deep sleep. Hold BOOT, tap RST, release BOOT, upload. |
+| Short battery life | Generic DevKit, an added LED, or a buck with high quiescent current. See Power above. |
+
+## Files
+
+```
+platformio.ini            PlatformIO + VS Code project (FireBeetle 2 ESP32-E)
+src/main.cpp              All firmware: Wi-Fi, NTP, Strava, calendar, pie chart, sleep
+include/config.h          Pins, timezone, refresh hour, Strava limits (no secrets)
+include/secrets.h.example Copy to secrets.h and fill in (git-ignored)
+scripts/get_strava_token.py  One-time OAuth helper
+docs/sample-layout.webp   Target layout, sample week
+docs/wiring.md            Wiring + low-power notes
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
